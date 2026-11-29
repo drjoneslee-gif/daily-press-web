@@ -17,14 +17,23 @@ Each generation makes one request. The body appears once in that request. Cached
 
 ## Data and privacy
 
-- Articles, translations, quizzes and history stay in IndexedDB in this browser, under this site address. They are not uploaded to GitHub.
+- Articles, translations, quizzes and history have a local IndexedDB copy. With **Settings → Sync across devices** connected, the journal is also saved to your separate **private** GitHub data repository. Public repositories are rejected.
 - The selected AI service receives article text only when generating a study set or completing missing reading material.
 - Your key stays in this tab's session storage, survives refresh, and is excluded from backups. Disconnect to remove it. Browser session restoration may restore session storage; do not connect on a shared device.
 - No analytics, external scripts, remote fonts or shared API keys are included.
-- Export a backup in Settings before clearing site data, moving devices or changing the site address. Import adds non-conflicting records; existing articles are kept. It is not automatic cloud sync.
+- Connect the same private data repository on each device. Saving, reopening the app, reconnecting to the internet and periodic checks trigger sync. Keep the page open until the status says **Synced** before switching devices. Offline edits wait locally. Backups remain useful before clearing browser data.
 - The previous Android app's private phone database is not automatically accessible to this website. Android data needs an export from that app before it can be imported; an APK alone does not contain the user's current phone database.
 
 ## GitHub Pages
+
+### Private cross-device data
+
+The public app is hosted separately from private reading data. The prepared data repository is `drjoneslee-gif/daily-press-data`.
+Create a fine-grained GitHub token limited to that repository with **Contents: Read and write**, then enter it in **Settings → Sync across devices** on both PC and phone. The GitHub token and AI keys are never written into the journal or app repository. **Remember this connection** explicitly stores the token in this browser; otherwise it lasts for the browser tab session. Disconnect removes the stored token but keeps local articles. Renew expired tokens in Settings.
+
+The app verifies repository privacy before every sync. Updates use GitHub's content SHA to avoid replacing another device's newer save. Independent articles and scores are merged. Simultaneous edits to the same article are preserved as separate conflict copies in Archive. GitHub commit history retains earlier data versions. Sync is capped at 30 MB per journal; an error keeps local work. Initial connection includes existing local articles. Previous Android records require a one-time export/import before joining web sync. Unsubmitted quiz answers and AI keys remain device-local.
+
+Sync tests use two isolated browser contexts and a simulated GitHub API to check upload/pull, edits, trash/restore, offline recovery, concurrent edits and scores, pending changes during upload, large journals, and blocked public repositories. Actual account access needs your GitHub token.
 
 Upload only the files in this directory to a public repository. Never upload the parent workspace, databases, user backups, signing keys or credentials.
 

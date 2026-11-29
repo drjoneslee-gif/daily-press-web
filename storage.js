@@ -129,15 +129,16 @@ function openDatabase(){return database??=new Promise((resolve,reject)=>{
  request.onerror=()=>{database=null;reject(Error('Browser storage is unavailable. Allow site storage and reopen Daily Press.'))};
  request.onblocked=()=>reject(Error('Close other Daily Press tabs, then reopen this page.'));
 })}
-async function transaction(action){
+async function transaction(action,syncImport=false){
  const db=await openDatabase();
  return new Promise((resolve,reject)=>{
-  const tx=db.transaction('journal','readwrite'),bucket=tx.objectStore('journal'),request=bucket.get('data');let result,error;
+  const tx=db.transaction('journal','readwrite'),bucket=tx.objectStore('journal'),request=bucket.get('data');let result,error,changed=false;
   request.onsuccess=()=>{try{
    activeData=request.result||{articles:[],attempts:[],preferences:null};
-   const store=openStore('browser');result=action(store,activeData);bucket.put(activeData,'data');
+   const before=JSON.stringify([activeData.articles,activeData.attempts,activeData.preferences]);
+   const store=openStore('browser');result=action(store,activeData);changed=before!==JSON.stringify([activeData.articles,activeData.attempts,activeData.preferences]);bucket.put(activeData,'data');
   }catch(e){error=e;tx.abort()}finally{activeData=null}};
-  tx.oncomplete=()=>resolve(result);
+  tx.oncomplete=()=>{resolve(result);if(changed&&!syncImport)window.dispatchEvent(new Event('daily-local-change'))};
   tx.onabort=()=>reject(error||Error('Could not save. Your browser may be out of space; export a backup before clearing anything.'));
   tx.onerror=()=>{};
  });
@@ -173,7 +174,21 @@ function validArticle(a){
  if(a.vocabulary.some(w=>!string(w?.term)||!string(w.meaning)||!string(w.example)))throw Error('Invalid vocabulary.');
  if(a.versions!=null){if(!Array.isArray(a.versions)||a.versions.length>1000)throw Error('Invalid article versions.');for(const version of a.versions)validArticle(version);}
 }
+function validateBackup(data){
+ const text=JSON.stringify(data);
+ if(text.length>30000000)throw Error('The journal exceeds 30 MB. Export a backup before continuing.');
+ if(/sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{30,}|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}/.test(text))throw Error('The journal contains an API key or GitHub token. Remove it from article text before syncing.');
+ if(data?.format!=='daily-press-backup'||data.version!==1||!Array.isArray(data.articles)||!Array.isArray(data.attempts)||data.articles.length>5000||data.attempts.length>50000)throw Error('This is not a supported Daily Press journal.');
+ data.articles.forEach(validArticle);
+ if(new Set(data.articles.map(a=>a.id)).size!==data.articles.length||new Set(data.attempts.map(r=>r.id)).size!==data.attempts.length)throw Error('The journal contains duplicate records.');
+ for(const r of data.attempts){const a=data.articles.find(a=>a.id===r?.articleId),v=a&&((a.revision||1)===(r.revision||1)?a:a.versions?.find(v=>(v.revision||1)===(r.revision||1)));if(!v||typeof r.id!=='string'||r.id.length>80||typeof r.title!=='string'||!Number.isFinite(Date.parse(r.date))||!Array.isArray(r.responses)||!r.responses.length||r.responses.some(x=>!v.questions.some(q=>q.id===x.id)||!Number.isInteger(x.choice)||x.choice<0||x.choice>3||typeof x.correct!=='boolean')||r.total!==r.responses.length||r.correct!==r.responses.filter(x=>x.correct).length)throw Error('The journal contains an invalid score. Nothing was replaced.');}
+ if(data.settings!=null&&(typeof data.settings!=='object'||Array.isArray(data.settings)))throw Error('Invalid reading settings.');
+ return data;
+}
 window.DailyPressWeb={
+ syncRead(key){return transaction((s,d)=>({snapshot:{format:'daily-press-backup',version:1,articles:d.articles.map(x=>JSON.parse(x.document)),attempts:d.attempts.map(x=>JSON.parse(x.document)),settings:s.settings()},base:d.syncBases?.[key]||null}),true)},
+ syncCommit(key,sent,snapshot,merge){return transaction((s,d)=>{const current={format:'daily-press-backup',version:1,articles:d.articles.map(x=>JSON.parse(x.document)),attempts:d.attempts.map(x=>JSON.parse(x.document)),settings:s.settings()};const next=merge(current,sent,snapshot);validateBackup(next);d.articles=next.articles.map(a=>({id:a.id,fingerprint:a.raw.replace(/\s+/g,' ').toLowerCase(),document:JSON.stringify(a),created_at:a.createdAt}));d.attempts=next.attempts.map(r=>({id:r.id,article_id:r.articleId,document:JSON.stringify(r),created_at:r.date}));s.settings(next.settings||{});d.syncBases={...(d.syncBases||{}),[key]:sent};return next},true)},
+ validateBackup,
  async api(url,method='GET',p={}){
   if(url==='/api/state')return {...await transaction(s=>s.state()),ai:aiStatus()};
   if(url==='/api/connect'){await window.WebAI.connect(p);return aiStatus()}
@@ -189,7 +204,7 @@ window.DailyPressWeb={
    if(match[2]==='restore')return s.trash(id,true);
    if(a.deletedAt)throw Error('Restore this article from Archive first.');
    if(match[2]==='text')return s.editText(id,p);
-   if(match[2]==='attempts')return s.attempt(id,p);
+   if(match[2]==='attempts'){if(p.studySignature!==undefined&&p.studySignature!==JSON.stringify([a.raw,a.questions]))throw Error('This study changed on another device. Your answers have not been graded. Reopen your article or its conflict copy from Archive.');return s.attempt(id,p)}
    if(!match[2]&&method==='PATCH')return s.patchArticle(id,p);
    throw Error('Unknown request.');
   });
@@ -222,4 +237,69 @@ window.DailyPressWeb={
   this.download('Daily-Press-reminder.ics',['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Mohani Lab//Daily Press//EN','BEGIN:VEVENT','UID:daily-press-reading@local','DTSTAMP:'+stamp,'DTSTART:'+local,'DURATION:PT15M','RRULE:FREQ=DAILY','SUMMARY:Daily Press - time to read','DESCRIPTION:Read an article and complete your study set.','BEGIN:VALARM','TRIGGER:PT0M','ACTION:DISPLAY','DESCRIPTION:Daily Press - time to read','END:VALARM','END:VEVENT','END:VCALENDAR',''].join('\r\n'),'text/calendar');
  }
 };
+})();
+
+(()=>{
+'use strict';
+const KEY='daily-press-github:'+location.pathname.replace(/index\.html$/,''),FILE='daily-press.json';
+const empty=()=>({format:'daily-press-backup',version:1,articles:[],attempts:[],settings:{}});
+const stable=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const equal=(a,b)=>stable(a)===stable(b);
+const copy=v=>JSON.parse(JSON.stringify(v));
+// Stable conflict IDs make retrying the same merge idempotent. These are not security hashes.
+function conflictId(value){const text=stable(value),seeds=[2166136261,2246822519,3266489917,668265263];const hex=seeds.map(seed=>{let h=seed;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);return(h>>>0).toString(16).padStart(8,'0')}).join('');return hex.slice(0,8)+'-'+hex.slice(8,12)+'-4'+hex.slice(13,16)+'-a'+hex.slice(17,20)+'-'+hex.slice(20)}
+function merge(local,remote,base){
+ base=base||empty();const articles=new Map(remote.articles.map(a=>[a.id,copy(a)])),baseline=new Map(base.articles.map(a=>[a.id,a])),remap=new Map();
+ for(const a of local.articles){const r=articles.get(a.id),b=baseline.get(a.id);if(!r||equal(r,b)){articles.set(a.id,copy(a));continue}if(equal(a,r))continue;if(equal(a,b)){const movedId=conflictId(['article',a.id,a]);if(articles.get(movedId)?.syncConflictOf===a.id)remap.set(a.id,movedId);continue;}
+  const id=conflictId(['article',a.id,a]);const cloned={...copy(a),id,title:a.title+' (conflict copy)',syncConflictOf:a.id};
+  if(articles.has(id)&&!equal(articles.get(id),cloned))throw Error('A conflicting copy needs manual review. No data was overwritten.');articles.set(id,cloned);remap.set(a.id,id);
+ }
+ const attempts=new Map(remote.attempts.map(r=>[r.id,copy(r)])),baseAttempts=new Map(base.attempts.map(r=>[r.id,r]));
+ for(const original of local.attempts){
+  // A previous merge can move a score to a conflict copy. Do not replay its old
+  // identity from the unchanged snapshot when committing a completed upload.
+  if(equal(original,baseAttempts.get(original.id))&&(attempts.has(original.id)||remote.attempts.some(x=>x.syncConflictOf===original.id)))continue;
+  let r=copy(original);if(remap.has(r.articleId)&&!equal(r,baseAttempts.get(r.id))){r.articleId=remap.get(r.articleId);r.id=conflictId(['score',r]);r.title=articles.get(r.articleId).title;r.syncConflictOf=original.id}const other=attempts.get(r.id);if(other&&!equal(other,r)){r.id=conflictId(['score',r]);r.syncConflictOf=original.id}attempts.set(r.id,r)
+ }
+ const settings={};for(const k of new Set([...Object.keys(local.settings||{}),...Object.keys(remote.settings||{})])){const l=local.settings?.[k],r=remote.settings?.[k],b=base.settings?.[k];settings[k]=r===undefined?l:equal(l,b)?r:equal(r,b)?l:r;}
+ return {format:'daily-press-backup',version:1,articles:[...articles.values()].sort((a,b)=>a.id.localeCompare(b.id)),attempts:[...attempts.values()].sort((a,b)=>a.id.localeCompare(b.id)),settings:settings||{}};
+}
+function loadConfig(){try{const value=JSON.parse(sessionStorage.getItem(KEY)||localStorage.getItem(KEY)||'null');return value&&/^[A-Za-z0-9-]+$/.test(value.owner)&&/^[A-Za-z0-9_.-]+$/.test(value.repo)&&typeof value.token==='string'?value:null}catch{return null}}
+let config=loadConfig(),inflight,timer,status={connected:!!config,busy:false,owner:config?.owner||'',repo:config?.repo||'',lastSynced:null,error:'',pending:false,conflicts:0};
+function announce(patch={}){Object.assign(status,patch);window.dispatchEvent(new Event('daily-sync-status'))}
+function schedule(delay=1200){clearTimeout(timer);if(config)timer=setTimeout(()=>syncNow().catch(()=>{}),delay)}
+function encode(text){const bytes=new TextEncoder().encode(text);if(bytes.length>30000000)throw Error('Cloud journal is over 30 MB. Export a backup and contact support.');let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(s)}
+function decode(text){return new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(text.replace(/\s/g,'')),c=>c.charCodeAt(0)))}
+function message(code){return code===401?'GitHub token is invalid or expired. Reconnect in Settings.':code===403?'GitHub denied access or the request limit was reached. Check Contents read/write permission and try later.':code===404?'Private repository was not found. Check its name and token access.':`GitHub sync failed (${code}). Your local data is safe.`}
+async function request(c,path,options={}){const response=await fetch('https://api.github.com'+path,{method:options.method||'GET',credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(30000),headers:{Accept:options.raw?'application/vnd.github.raw+json':'application/vnd.github+json',Authorization:'Bearer '+c.token,'X-GitHub-Api-Version':'2022-11-28',...(options.body?{'Content-Type':'application/json'}:{})},...(options.body?{body:JSON.stringify(options.body)}:{})});if(!response.ok&&!options.allow?.includes(response.status))throw Error(message(response.status));return response}
+const repoPath=c=>'/repos/'+encodeURIComponent(c.owner)+'/'+encodeURIComponent(c.repo);
+async function verify(c){const r=await(await request(c,repoPath(c))).json();if(r.private!==true)throw Error('Choose a private data repository. Articles cannot sync to a public repository.');if(r.archived)throw Error('This repository is archived. Choose an active private repository.');if(r.permissions?.push===false)throw Error('This token needs Contents read/write access to the private repository.');return r}
+async function remoteRead(c){const path=repoPath(c),r=await request(c,path+'/contents/'+FILE,{allow:[404]});if(r.status===404)return {snapshot:empty(),sha:null};const file=await r.json();if(file.type!=='file'||typeof file.sha!=='string'||file.size>30000000)throw Error('The cloud journal is invalid or exceeds 30 MB. Local data was kept.');let text;if(file.encoding==='base64'&&typeof file.content==='string')text=decode(file.content);else text=await(await request(c,path+'/git/blobs/'+file.sha,{raw:true})).text();const snapshot=JSON.parse(text);DailyPressWeb.validateBackup(snapshot);return {snapshot,sha:file.sha}}
+function active(c){return config&&config.owner===c.owner&&config.repo===c.repo&&config.token===c.token}
+async function perform(c){
+ await verify(c);const key=c.owner.toLowerCase()+'/'+c.repo.toLowerCase();
+ for(let round=0;round<3;round++){
+  if(!active(c))return;const {snapshot:remote,sha}=await remoteRead(c),{snapshot:local,base}=await DailyPressWeb.syncRead(key);let merged=merge(local,remote,base);DailyPressWeb.validateBackup(merged);
+  if(!active(c))return;
+  if(!equal(merged,remote)){
+   const response=await request(c,repoPath(c)+'/contents/'+FILE,{method:'PUT',body:{message:'Sync Daily Press reading journal',content:encode(JSON.stringify(merged)),...(sha?{sha}:{})},allow:[409,422]});
+   if(response.status===409||response.status===422){if(round<2)continue;throw Error('Another device is saving. Your changes are kept here; tap Sync now shortly.');}
+  }
+  if(!active(c))return;
+  const current=await DailyPressWeb.syncCommit(key,merged,local,merge),pending=!equal(current,merged);
+  announce({lastSynced:new Date().toISOString(),pending,error:'',conflicts:current.articles.filter(a=>a.syncConflictOf&&!a.deletedAt).length});window.dispatchEvent(new Event('daily-sync-data'));if(pending)schedule(1500);return;
+ }
+}
+async function syncNow(){if(!config)return;if(inflight)return inflight;const c={...config};announce({busy:true,error:''});inflight=(async()=>{try{if(!navigator.onLine)throw Error('Offline. Changes are saved here and will sync when you reconnect.');if(!navigator.locks)throw Error('Use a current browser to sync safely.');await navigator.locks.request('daily-press-cloud:'+KEY,()=>perform(c));}catch(e){if(active(c))announce({error:e instanceof TypeError?'Could not reach GitHub. Local changes are safe; reconnect to the internet and try again.':e.message});throw e}finally{inflight=null;announce({busy:false})}})();return inflight}
+window.DailyPressSync={
+ status:()=>({...status}),
+ async connect(input){const c={owner:String(input.owner||'').trim(),repo:String(input.repo||'').trim(),token:String(input.token||'').trim()};if(!/^[A-Za-z0-9-]+$/.test(c.owner)||!/^[A-Za-z0-9_.-]+$/.test(c.repo)||!c.token)throw Error('Enter your GitHub owner, private repository and access token.');if(inflight)throw Error('Wait for the current sync before changing the connection.');await verify(c);sessionStorage.removeItem(KEY);localStorage.removeItem(KEY);(input.remember?localStorage:sessionStorage).setItem(KEY,JSON.stringify(c));config=c;announce({connected:true,owner:c.owner,repo:c.repo,error:'',lastSynced:null,pending:true});await syncNow();return this.status()},
+ disconnect(){config=null;clearTimeout(timer);sessionStorage.removeItem(KEY);localStorage.removeItem(KEY);announce({connected:false,owner:'',repo:'',error:'',pending:false,lastSynced:null})},
+ syncNow
+};
+addEventListener('daily-local-change',()=>{if(config){announce({pending:true});schedule()}});
+addEventListener('online',()=>schedule(100));addEventListener('focus',()=>schedule(100));
+addEventListener('storage',e=>{if(e.key===KEY){config=loadConfig();announce({connected:!!config,owner:config?.owner||'',repo:config?.repo||'',error:'',lastSynced:null});schedule(100)}});
+setInterval(()=>{if(document.visibilityState==='visible'&&!inflight)schedule(100)},60000);
+schedule(200);
 })();

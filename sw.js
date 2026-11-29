@@ -1,4 +1,4 @@
-const CACHE='daily-press-68c63f42f11a-'+new URL(self.registration.scope).pathname;
+const CACHE='daily-press-efe966d92d49-'+new URL(self.registration.scope).pathname;
 const ASSETS=['./','./index.html','./style.css','./app.js','./ai.js','./storage.js','./icon.svg','./manifest.webmanifest'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(ASSETS))));
 // Updates wait for an explicit user click; no reload while a quiz is being answered.
